@@ -130,6 +130,7 @@ def db_init(db_path: str) -> None:
         os.makedirs(parent, exist_ok=True)
 
     with sqlite3.connect(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute("""
         CREATE TABLE IF NOT EXISTS actions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -180,12 +181,16 @@ def db_init(db_path: str) -> None:
             list_id TEXT,
             list_unsubscribe TEXT,
 
+            header_names TEXT,
             first_seen_ts TEXT NOT NULL,
             last_seen_ts TEXT NOT NULL,
 
             PRIMARY KEY (account, mailbox, uidvalidity, uid)
         );
         """)
+        cache_columns = {row[1] for row in conn.execute("PRAGMA table_info(msg_cache)")}
+        if "header_names" not in cache_columns:
+            conn.execute("ALTER TABLE msg_cache ADD COLUMN header_names TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_cache_internaldate ON msg_cache(account, mailbox, internaldate);")
 
         conn.execute("""
@@ -236,8 +241,8 @@ def db_upsert_cache(conn: sqlite3.Connection, account: str, mailbox: str, uidval
     INSERT INTO msg_cache(
         account, mailbox, uidvalidity, uid,
         internaldate, date_hdr, message_id, from_raw, subject, list_id, list_unsubscribe,
-        first_seen_ts, last_seen_ts
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        header_names, first_seen_ts, last_seen_ts
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(account, mailbox, uidvalidity, uid)
     DO UPDATE SET
         internaldate=excluded.internaldate,
@@ -247,6 +252,7 @@ def db_upsert_cache(conn: sqlite3.Connection, account: str, mailbox: str, uidval
         subject=excluded.subject,
         list_id=excluded.list_id,
         list_unsubscribe=excluded.list_unsubscribe,
+        header_names=excluded.header_names,
         last_seen_ts=excluded.last_seen_ts
     """, (
         account, mailbox, uidvalidity, int(uid),
@@ -257,6 +263,7 @@ def db_upsert_cache(conn: sqlite3.Connection, account: str, mailbox: str, uidval
         hdr.get("subject"),
         hdr.get("list_id"),
         hdr.get("list_unsubscribe"),
+        json.dumps(sorted(hdr["header_names"])),
         now, now
     ))
 
@@ -377,6 +384,7 @@ class Rule:
     from_rx: Optional[re.Pattern]
     subject_rx: Optional[re.Pattern]
     match_mode: str  # "any" (OR) or "all" (AND among defined fields)
+    header_exists: Optional[str] = None
 
 
 def compile_rules(raw_rules: list) -> List[Rule]:
@@ -386,12 +394,19 @@ def compile_rules(raw_rules: list) -> List[Rule]:
         if mode not in ("any", "all"):
             raise ValueError(f'Rule "{r.get("name","<unnamed>")}": match must be "any" or "all" (got {mode!r})')
 
+        header_name = r.get("header_exists")
+        if "header_exists" in r and (
+            not isinstance(header_name, str) or not re.fullmatch(r"[!-9;-~]+", header_name)
+        ):
+            raise ValueError(f'Rule "{r.get("name", "<unnamed>")}": header_exists must be a header field name')
+
         out.append(Rule(
             name=r["name"],
             days=int(r.get("days", 0)),
             from_rx=re.compile(r["from_regex"], re.IGNORECASE) if r.get("from_regex") else None,
             subject_rx=re.compile(r["subject_regex"], re.IGNORECASE) if r.get("subject_regex") else None,
             match_mode=mode,
+            header_exists=header_name.lower() if header_name else None,
         ))
     return out
 
@@ -448,19 +463,18 @@ def resolve_rules_for_account(raw_rules_cfg: Any, account_key: str) -> List[dict
     return out
 
 
-def rule_matches(rule: Rule, frm: str, subj: str) -> bool:
-    from_ok = bool(rule.from_rx.search(frm)) if rule.from_rx else False
-    subj_ok = bool(rule.subject_rx.search(subj)) if rule.subject_rx else False
+def rule_matches(rule: Rule, frm: str, subj: str, header_names: Iterable[str] = ()) -> bool:
+    checks: List[bool] = []
+    if rule.from_rx:
+        checks.append(bool(rule.from_rx.search(frm)))
+    if rule.subject_rx:
+        checks.append(bool(rule.subject_rx.search(subj)))
+    if rule.header_exists:
+        checks.append(rule.header_exists in header_names)
 
     if rule.match_mode == "all":
-        checks: List[bool] = []
-        if rule.from_rx:
-            checks.append(from_ok)
-        if rule.subject_rx:
-            checks.append(subj_ok)
         return bool(checks) and all(checks)
-
-    return from_ok or subj_ok
+    return any(checks)
 
 
 # -----------------------------
@@ -513,10 +527,9 @@ def uid_fetch_headers(imap: imaplib.IMAP4, uids: List[int]) -> Dict[int, dict]:
     if not uids:
         return {}
 
-    fields = "FROM SUBJECT DATE MESSAGE-ID LIST-ID LIST-UNSUBSCRIBE"
     uidset = ",".join(str(u) for u in uids)
 
-    typ, data = imap.uid("FETCH", uidset, f"(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS ({fields})])")
+    typ, data = imap.uid("FETCH", uidset, "(UID INTERNALDATE BODY.PEEK[HEADER])")
     if typ != "OK":
         raise RuntimeError(f"UID FETCH failed: {data}")
 
@@ -540,6 +553,7 @@ def uid_fetch_headers(imap: imaplib.IMAP4, uids: List[int]) -> Dict[int, dict]:
 
         msg = email.message_from_bytes(raw_hdr)
         out[uid] = {
+            "header_names": {name.lower() for name in msg.keys()},
             "internaldate": internaldate,
             "date_hdr": decode_mime_header(msg.get("Date", "")),
             "message_id": decode_mime_header(msg.get("Message-ID", "")),
@@ -701,9 +715,18 @@ def ttl_process_from_cache(conn: sqlite3.Connection, imap: imaplib.IMAP4,
                            max_per_rule: int,
                            delete_from_source: bool) -> Tuple[int, int, int]:
     now = utc_now()
+    check_header_names = any(rule.header_exists for rule in rules)
+    if check_header_names:
+        missing = conn.execute("""
+            SELECT uid FROM msg_cache
+            WHERE account=? AND mailbox=? AND uidvalidity=? AND header_names IS NULL
+        """, (account, mailbox, uidvalidity)).fetchall()
+        for part in chunks([uid for (uid,) in missing], 200):
+            for uid, headers in uid_fetch_headers(imap, part).items():
+                db_upsert_cache(conn, account, mailbox, uidvalidity, uid, headers)
 
     rows = conn.execute("""
-        SELECT uid, internaldate, from_raw, subject, date_hdr, message_id, list_id, list_unsubscribe
+        SELECT uid, internaldate, from_raw, subject, date_hdr, message_id, list_id, list_unsubscribe, header_names
         FROM msg_cache
         WHERE account=? AND mailbox=? AND uidvalidity=?
     """, (account, mailbox, uidvalidity)).fetchall()
@@ -713,7 +736,8 @@ def ttl_process_from_cache(conn: sqlite3.Connection, imap: imaplib.IMAP4,
     copied = 0
     per_rule_counts: Dict[str, int] = {r.name: 0 for r in rules}
 
-    for (uid, internal_s, frm, subj, date_hdr, message_id, list_id, list_unsub) in rows:
+    for (uid, internal_s, frm, subj, date_hdr, message_id, list_id, list_unsub, names_json) in rows:
+        header_names = set(json.loads(names_json)) if check_header_names and names_json else set()
         #if "codex" in (subj or "").lower() or "astral" in (frm or "").lower():
         #    print("DEBUG ACT CANDIDATE:", frm, " // ", subj)
 
@@ -724,7 +748,7 @@ def ttl_process_from_cache(conn: sqlite3.Connection, imap: imaplib.IMAP4,
         # Find first matching rule by headers (independent of TTL)
         winner: Optional[Rule] = None
         for r in rules:
-            if rule_matches(r, frm or "", subj or ""):
+            if rule_matches(r, frm or "", subj or "", header_names):
                 winner = r
                 break
 
@@ -823,7 +847,7 @@ def ignore_age_sweep(conn: sqlite3.Connection, imap: imaplib.IMAP4,
 
             winner: Optional[Rule] = None
             for r in rules:
-                if rule_matches(r, frm, subj):
+                if rule_matches(r, frm, subj, h["header_names"]):
                     winner = r
                     break
 

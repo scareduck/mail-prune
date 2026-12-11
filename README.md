@@ -62,6 +62,21 @@ rules:
 
 `rules.global` applies to every account. `rules.per_address.<username-email>` applies only to that account.
 
+### Match a header by name
+
+`header_exists` checks for the presence of one email header by name, case-insensitively. An empty header still counts as present. Use `match: all` to require both the sender and the header. The default, `match: any`, matches when any configured condition is true.
+
+```yaml
+rules:
+  - name: choovio-mailing-list
+    days: 14
+    match: all
+    from_regex: '(^|<)sales@choovio\.com(>|$)'
+    header_exists: List-ID
+```
+
+Header rules work in TTL mode and in `--ignore-age` sweeps. On the first TTL run with a header rule, existing cache entries without header names are refreshed automatically.
+
 ## Multi-account behavior notes
 
 - Best effort: one account failure does not abort other accounts.
