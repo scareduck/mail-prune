@@ -30,7 +30,6 @@ accounts:
     credentials_key: me@example.com
     credentials_json: ~/.config/mail-prune/creds.json
     host: imap.example.com
-    mailbox: INBOX
     action: copy_to_folder
     target_mailbox: PurgeQueue
 
@@ -50,9 +49,14 @@ rules:
 
   per_address:
     me@example.com:
-      - name: repo-notifications
-        days: 7
-        subject_regex: "\\[repo\\]"
+      INBOX:
+        - name: repo-notifications
+          days: 7
+          subject_regex: "\\[repo\\]"
+      Commercial Junk Mail:
+        - name: junk-folder-expiry
+          days: 30
+          subject_regex: ".*"
 
     alerts@example.net:
       - name: old-alerts
@@ -61,6 +65,13 @@ rules:
 ```
 
 `rules.global` applies to every account. `rules.per_address.<username-email>` applies only to that account.
+
+An account's `mailbox` is optional and defaults to `INBOX`. It sets the account's *primary* mailbox: the one that `rules.global` and plain-list `per_address` rules apply to. In the example above, `alerts@example.net` sets `mailbox: Alerts`, so its plain-list rules and the global rules run against `Alerts`.
+
+`per_address.<email>` takes one of two forms:
+
+- **A list of rules** (as for `alerts@example.net`). These apply to the primary mailbox.
+- **A map of mailbox name to rules** (as for `me@example.com`). Each list applies **only** in its own mailbox. Global rules still apply to the primary mailbox. A `.*` rule under `Commercial Junk Mail` never touches `INBOX`.
 
 ### Match a header by name
 
@@ -77,6 +88,27 @@ rules:
 
 Header rules work in TTL mode and in `--ignore-age` sweeps. On the first TTL run with a header rule, existing cache entries without header names are refreshed automatically.
 
+### Scope a rule to specific mailboxes
+
+By default a rule applies only to the account's primary mailbox: its configured `mailbox` (default `INBOX`), or the `--mailbox` folders when you pass that flag. A rule is *scoped* when it sits under a mailbox key in `per_address` (see above), or when it has its own `mailboxes` key (one name or a list). The `mailboxes` key is mainly for `rules.global`, where there is no per-mailbox section. A rule under a mailbox key must not also set `mailboxes`. Scoped rules never touch the primary mailbox unless they name it.
+
+```yaml
+rules:
+  global:
+    - name: junk-folder-expiry
+      days: 30
+      subject_regex: ".*"
+      mailboxes: [Commercial Junk Mail, Spam]
+```
+
+On a normal run (no `--mailbox`), every mailbox named by a scoped rule is scanned along with the primary one, using TTL mode, and only the rules that apply to it. With `--mailbox`, only those folders are scanned, and each one gets only the rules that belong to it. Unscoped rules belong to the account's configured `mailbox`, so `--mailbox Spam` does not run your INBOX rules against Spam. To run another mailbox's rules on an archive folder, borrow them with `--rules-from`:
+
+```
+mail-prune.py --mailbox Archive/2024 --rules-from INBOX
+```
+
+A `--mailbox` folder with no rules of its own and no `--rules-from` is skipped with a warning. `INBOX` is matched case-insensitively. Other names must match exactly. The destination mailbox (`target_mailbox`/`trash_mailbox`) is never scanned. If a scoped rule or `--mailbox` names it, that account fails with an error.
+
 ## Multi-account behavior notes
 
 - Best effort: one account failure does not abort other accounts.
@@ -87,6 +119,8 @@ Header rules work in TTL mode and in `--ignore-age` sweeps. On the first TTL run
 ## CLI account/mailbox selection behavior
 
 - `--address <email>` limits processing to a single configured account whose `username` matches that address.
-- `--mailbox <name>` can be repeated and overrides configured default mailbox selection.
-- If `--mailbox` is provided, `--ignore-age` defaults to enabled (archival-folder behavior).
+- `--mailbox <name>` can be repeated and overrides configured default mailbox selection. Each folder uses only its own rules.
+- `--rules-from <mailbox>` (repeatable, requires `--mailbox`) also applies the rules belonging to that mailbox.
+- If `--mailbox` is provided, `--ignore-age` defaults to enabled (archival-folder behavior). A warning is printed to stderr when this happens implicitly.
+- `INBOX` is case-insensitive everywhere: `--mailbox Inbox`, `mailbox: inbox` and `INBOX` all refer to the same mailbox and share cache, queue and rule state. Rows that older versions stored under another spelling are merged into `INBOX` automatically on startup.
 - Use `--noignore-age` to force TTL mode even when `--mailbox` is specified.

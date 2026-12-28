@@ -217,6 +217,29 @@ def db_init(db_path: str) -> None:
         );
         """)
 
+        merge_inbox_aliases(conn)
+
+
+def merge_inbox_aliases(conn: sqlite3.Connection) -> None:
+    """
+    IMAP treats INBOX case-insensitively, but older runs keyed rows by the literal
+    --mailbox spelling (e.g. "Inbox"). Fold those rows into "INBOX". Where a row
+    already exists under "INBOX" the canonical row wins (rule_state keeps the newer
+    timestamp). The actions log is relabelled, never dropped.
+    """
+    alias = "mailbox <> 'INBOX' AND upper(mailbox) = 'INBOX'"
+    conn.execute(f"""
+        INSERT INTO rule_state(account, mailbox, rule_name, last_seen_match_ts)
+        SELECT account, 'INBOX', rule_name, max(last_seen_match_ts)
+        FROM rule_state WHERE {alias} GROUP BY account, rule_name
+        ON CONFLICT(account, mailbox, rule_name) DO UPDATE SET
+            last_seen_match_ts = max(coalesce(last_seen_match_ts, ''), coalesce(excluded.last_seen_match_ts, ''))
+    """)
+    for table in ("msg_cache", "queued", "mailbox_state", "rule_state"):
+        conn.execute(f"UPDATE OR IGNORE {table} SET mailbox = 'INBOX' WHERE {alias}")
+        conn.execute(f"DELETE FROM {table} WHERE {alias}")
+    conn.execute(f"UPDATE actions SET mailbox = 'INBOX' WHERE {alias}")
+
 
 def db_set_state(conn: sqlite3.Connection, account: str, mailbox: str, uidvalidity: int, last_seen_uid: int) -> None:
     conn.execute("""
@@ -310,28 +333,32 @@ def db_mark_rule_seen(conn: sqlite3.Connection, account: str, mailbox: str, rule
 
 
 def stale_rule_warnings_deadman(conn: sqlite3.Connection, raw_rules: list, now: datetime,
-                                account: str, mailboxes: List[str]) -> List[str]:
-    """Warn if we haven't SEEN a match for a rule in stale_after_days (dead-man switch)."""
+                                account: str, rule_homes: List[Tuple[str, ...]]) -> List[str]:
+    """
+    Warn if we haven't SEEN a match for a rule in stale_after_days (dead-man switch).
+    rule_homes[i] is the set of mailboxes raw_rules[i] normally runs in; only matches
+    recorded in those mailboxes count. Callers pass only rules whose home was scanned.
+    """
     thresholds: Dict[str, int] = {}
-    for r in raw_rules:
+    homes: Dict[str, set] = {}
+    for r, home in zip(raw_rules, rule_homes):
         sad = r.get("stale_after_days")
         if sad is not None:
             thresholds[r["name"]] = int(sad)
+            homes.setdefault(r["name"], set()).update(home)
     if not thresholds:
         return []
 
-    placeholders = ",".join("?" for _ in mailboxes)
-    q = f"""
+    rows = conn.execute("""
         SELECT rule_name, mailbox, last_seen_match_ts
         FROM rule_state
-        WHERE account=? AND mailbox IN ({placeholders})
-    """
-    rows = conn.execute(q, [account, *mailboxes]).fetchall()
+        WHERE account=?
+    """, (account,)).fetchall()
 
-    # last-seen per rule across scanned mailboxes
+    # last-seen per rule across that rule's home mailboxes
     last_seen: Dict[str, datetime] = {}
     for rn, mb, ts in rows:
-        if rn and ts:
+        if rn in homes and mb in homes[rn] and ts:
             dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
             cur = last_seen.get(rn)
             if cur is None or dt > cur:
@@ -385,6 +412,47 @@ class Rule:
     subject_rx: Optional[re.Pattern]
     match_mode: str  # "any" (OR) or "all" (AND among defined fields)
     header_exists: Optional[str] = None
+    # None = unscoped: applies to the account's primary mailbox(es).
+    # Otherwise the rule applies ONLY in these mailboxes.
+    mailboxes: Optional[Tuple[str, ...]] = None
+
+
+def norm_mailbox(name: str) -> str:
+    """IMAP treats INBOX case-insensitively; every other name is compared exactly."""
+    return "INBOX" if name.upper() == "INBOX" else name
+
+
+def parse_rule_mailboxes(r: dict) -> Optional[Tuple[str, ...]]:
+    if "mailboxes" not in r:
+        return None
+    raw = r["mailboxes"]
+    if isinstance(raw, str):
+        raw = [raw]
+    if (not isinstance(raw, list) or not raw
+            or not all(isinstance(m, str) and m.strip() for m in raw)):
+        raise ValueError(f'Rule "{r.get("name", "<unnamed>")}": mailboxes must be a mailbox name or a non-empty list of names')
+    out: List[str] = []
+    for m in raw:
+        m = norm_mailbox(m)
+        if m not in out:
+            out.append(m)
+    return tuple(out)
+
+
+def rule_home(rule: Rule, mailbox_default: str) -> Tuple[str, ...]:
+    """The mailboxes a rule belongs to: its scope, or the account's configured mailbox."""
+    return rule.mailboxes or (norm_mailbox(mailbox_default),)
+
+
+def rule_applies_to_mailbox(rule: Rule, mailbox: str, mailbox_default: str,
+                            borrowed_homes: Iterable[str] = ()) -> bool:
+    """
+    A rule runs in its home mailboxes only. borrowed_homes (from --rules-from) lets a
+    scanned mailbox use the rules that belong to other mailboxes, e.g. INBOX rules on
+    an archive folder.
+    """
+    homes = {norm_mailbox(mailbox)} | {norm_mailbox(m) for m in borrowed_homes}
+    return bool(homes & set(rule_home(rule, mailbox_default)))
 
 
 def compile_rules(raw_rules: list) -> List[Rule]:
@@ -407,6 +475,7 @@ def compile_rules(raw_rules: list) -> List[Rule]:
             subject_rx=re.compile(r["subject_regex"], re.IGNORECASE) if r.get("subject_regex") else None,
             match_mode=mode,
             header_exists=header_name.lower() if header_name else None,
+            mailboxes=parse_rule_mailboxes(r),
         ))
     return out
 
@@ -443,7 +512,11 @@ def resolve_rules_for_account(raw_rules_cfg: Any, account_key: str) -> List[dict
       - rules:
           global: [ ... ]
           per_address:
-            <email>: [ ... ]
+            <email>: [ ... ]          (rules for the account's primary mailbox)
+            <email>:                  (or: rules keyed by mailbox)
+              INBOX: [ ... ]
+              Commercial Junk Mail: [ ... ]
+    Rules under a mailbox key are scoped to that mailbox only.
     """
     if isinstance(raw_rules_cfg, list):
         return raw_rules_cfg
@@ -460,6 +533,21 @@ def resolve_rules_for_account(raw_rules_cfg: Any, account_key: str) -> List[dict
         out.extend(r for r in global_rules if isinstance(r, dict))
     if isinstance(address_rules, list):
         out.extend(r for r in address_rules if isinstance(r, dict))
+    elif isinstance(address_rules, dict):
+        for mb, mb_rules in address_rules.items():
+            if not isinstance(mb, str) or not mb.strip():
+                raise ValueError(f"per_address.{account_key}: mailbox keys must be mailbox names")
+            if not isinstance(mb_rules, list):
+                raise ValueError(f'per_address.{account_key}.{mb}: expected a list of rules')
+            for r in mb_rules:
+                if not isinstance(r, dict):
+                    continue
+                if "mailboxes" in r:
+                    raise ValueError(f'Rule "{r.get("name", "<unnamed>")}" under mailbox {mb!r}: '
+                                     f'remove its mailboxes key (the section already sets it)')
+                out.append({**r, "mailboxes": [mb]})
+    elif address_rules is not None:
+        raise ValueError(f"per_address.{account_key}: expected a list of rules or a mapping of mailbox -> rules")
     return out
 
 
@@ -936,10 +1024,19 @@ def main() -> int:
                     help="Backfill headers for all UIDs into cache (missing-only), then continue normal processing.")
     ap.add_argument("--mailbox", action="append", default=[],
                     help="Override the configured mailbox (repeatable). Also sets --ignore-age. Add --noignore-age to retain age checks.")
+    ap.add_argument("--rules-from", action="append", default=[], metavar="MAILBOX",
+                    help="With --mailbox: also apply the rules that belong to MAILBOX (repeatable), "
+                         "e.g. --mailbox Archive/2024 --rules-from INBOX.")
     ap.add_argument("--address", help="Only process this configured account.username address.")
     args = ap.parse_args()
 
+    if args.rules_from and not args.mailbox:
+        ap.error("--rules-from only makes sense with --mailbox")
+
     effective_ignore_age = args.ignore_age_opt if args.ignore_age_opt is not None else bool(args.mailbox)
+    if args.mailbox and args.ignore_age_opt is None:
+        print("WARNING: --mailbox implies --ignore-age: rule `days` limits are IGNORED and every "
+              "matching message is selected. Add --noignore-age to keep age checks.", file=sys.stderr)
 
     cfg = load_yaml_config(expand_path(args.config))
 
@@ -1000,8 +1097,8 @@ def main() -> int:
                 errors_all.append("SKIP account: missing username/credentials_json/credentials_key")
                 continue
 
-            raw_rules = resolve_rules_for_account(raw_rules_cfg, username)
             try:
+                raw_rules = resolve_rules_for_account(raw_rules_cfg, username)
                 rules = compile_rules(raw_rules)
             except ValueError as e:
                 errors_all.append(f"[{username}] invalid rules: {e}")
@@ -1022,7 +1119,7 @@ def main() -> int:
                 if not host:
                     raise RuntimeError("account.host is required")
 
-                mailbox_default = acct.get("mailbox", "INBOX")
+                mailbox_default = norm_mailbox(acct.get("mailbox", "INBOX"))
                 action = acct.get("action", "copy_to_folder")
                 target_mailbox = acct.get("target_mailbox", "PurgeQueue")
                 trash_mailbox = acct.get("trash_mailbox", "Trash")
@@ -1030,7 +1127,15 @@ def main() -> int:
                     raise RuntimeError("account.action must be copy_to_folder or copy_to_trash")
 
                 dest_mailbox = target_mailbox if action == "copy_to_folder" else trash_mailbox
-                mailboxes = args.mailbox[:] if args.mailbox else [mailbox_default]
+                # Without --mailbox: scan every rule's home mailbox. With it: scan only
+                # those folders; each uses its own rules plus any borrowed via --rules-from.
+                if args.mailbox:
+                    mailboxes = list(dict.fromkeys(norm_mailbox(m) for m in args.mailbox))
+                else:
+                    mailboxes = list(dict.fromkeys(mb for r in rules for mb in rule_home(r, mailbox_default)))
+                borrowed = [norm_mailbox(m) for m in args.rules_from]
+                if norm_mailbox(dest_mailbox) in {norm_mailbox(m) for m in mailboxes}:
+                    raise RuntimeError(f"refusing to scan destination mailbox '{dest_mailbox}'")
 
                 imap = connect_imap(host, port, starttls)
                 try:
@@ -1050,6 +1155,14 @@ def main() -> int:
                     total_cache_pruned = 0
 
                     for mailbox in mailboxes:
+                        mb_rules = [r for r in rules if rule_applies_to_mailbox(r, mailbox, mailbox_default, borrowed)]
+                        if not mb_rules:
+                            if args.mailbox:
+                                warnings_all.append(f"[{username}:{mailbox}] no rules belong to this mailbox; "
+                                                    f"skipped (use --rules-from, e.g. --rules-from INBOX)")
+                            elif args.verbose:
+                                print(f"[{username}:{mailbox}] no rules apply; skipping")
+                            continue
                         select_mailbox(imap, mailbox)
                         uidvalidity, uidnext = status_uidvalidity_uidnext(imap, mailbox)
                         if args.verbose:
@@ -1070,13 +1183,13 @@ def main() -> int:
                             total_ingested += ing
 
                         if effective_ignore_age:
-                            c, m, cp = ignore_age_sweep(conn, imap, username, mailbox, uidvalidity, rules,
+                            c, m, cp = ignore_age_sweep(conn, imap, username, mailbox, uidvalidity, mb_rules,
                                                         dest_mailbox, args.dry_run, args.verbose,
                                                         args.max_per_rule, delete_from_source)
                         else:
                             ing = ingest_new_headers_ttl(conn, imap, username, mailbox, uidvalidity, uidnext, args.verbose)
                             total_ingested += ing
-                            c, m, cp = ttl_process_from_cache(conn, imap, username, mailbox, uidvalidity, rules,
+                            c, m, cp = ttl_process_from_cache(conn, imap, username, mailbox, uidvalidity, mb_rules,
                                                               dest_mailbox, args.dry_run, args.verbose,
                                                               args.max_per_rule, delete_from_source)
                             if (not args.dry_run) and delete_from_source and expunge_after_run:
@@ -1093,7 +1206,13 @@ def main() -> int:
 
                     warnings: List[str] = []
                     if not effective_ignore_age:
-                        warnings = stale_rule_warnings_deadman(conn, raw_rules, utc_now(), username, mailboxes)
+                        # A rule's home is where its config puts it (not where a --mailbox
+                        # override happened to run it). Only check rules whose home was scanned.
+                        scanned = set(mailboxes)
+                        checked = [(raw, rule_home(r, mailbox_default)) for raw, r in zip(raw_rules, rules)]
+                        checked = [(raw, home) for raw, home in checked if scanned & set(home)]
+                        warnings = stale_rule_warnings_deadman(conn, [raw for raw, _ in checked], utc_now(),
+                                                               username, [home for _, home in checked])
                     warnings_all.extend(warnings)
 
                     summary = (
