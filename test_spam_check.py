@@ -105,7 +105,9 @@ def boxes():
     }
 
 
-class RunCheckedMain(unittest.TestCase):
+class MainHarness:
+    """Runs main() against FakeImap and a fake AI client."""
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -127,7 +129,7 @@ class RunCheckedMain(unittest.TestCase):
     def run_main(self, *argv):
         out = io.StringIO()
         with mock.patch.object(mp, "load_yaml_config", lambda p: json.loads(json.dumps(self.cfg))), \
-                mock.patch.object(mp, "connect_imap", lambda *a: FakeImap(self.boxes)), \
+                mock.patch.object(mp, "connect_imap", lambda *a: self.make_imap()), \
                 mock.patch.object(mp, "make_anthropic_client", lambda *a: self.client), \
                 mock.patch.object(mp, "send_smtp_email") as self.smtp, \
                 mock.patch("sys.argv", ["mail-prune.py", *argv]), \
@@ -135,10 +137,15 @@ class RunCheckedMain(unittest.TestCase):
             code = mp.main()
         return code, out.getvalue()
 
+    def make_imap(self):
+        return FakeImap(self.boxes)
+
     def verdicts(self):
         with contextlib.closing(sqlite3.connect(self.db)) as c:
             return dict(c.execute("SELECT uid, verdict FROM spam_checked"))
 
+
+class RunCheckedMain(MainHarness, unittest.TestCase):
     def test_daily_run_reports_candidate_once(self):
         code, out = self.run_main()
         self.assertEqual(code, 0, out)
@@ -210,7 +217,99 @@ class RunCheckedMain(unittest.TestCase):
         self.assertEqual(self.client.requests, [])
 
 
+class FlagImap(FakeImap):
+    """FakeImap that also answers FLAGS, for the inbox check's "seen" evidence."""
+
+    def __init__(self, boxes, seen):
+        super().__init__(boxes)
+        self.seen = seen
+
+    def uid(self, cmd, *args):
+        typ, data = super().uid(cmd, *args)
+        if cmd == "FETCH" and "FLAGS" in args[1]:
+            box = next(n for n, b in self.boxes.items() if b is self.box)
+            data = [(item[0].replace(b"(UID", b"(FLAGS (\\Seen) UID") if (box, int(item[0].split()[2])) in self.seen
+                     else item[0], item[1]) if isinstance(item, tuple) else item for item in data]
+        return typ, data
+
+
+class InboxCheck(MainHarness, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.cfg["inbox_check"] = {"enabled": True}
+        self.cfg["rules"] = [{"name": "known-noise", "days": 30, "from_regex": "woodpeck\\.com"}]
+        self.boxes["INBOX"] = {
+            10: raw("Woodpeckers <deals@e.woodpeck.com>", "Sale"),               # an INBOX rule handles it
+            11: raw("Shop Nation <promo@shopnation.com>", "Storage ideas"),
+            12: raw("Prize Desk <win@prize.example>", "You won!"),
+            13: raw("Mom <mom@gmail.com>", "Dinner"),
+        }
+        self.boxes["Commercial Junk Mail"] = {1: raw("Shop Nation <news@shopnation.com>", "Old sale")}
+        self.boxes["Spam"] = {}
+        kinds = {"shopnation": "commercial_junk", "prize": "spam"}
+        self.client = InboxClient(kinds)
+        self.seen = {("INBOX", 13)}
+
+    def make_imap(self):
+        return FlagImap(self.boxes, self.seen)
+
+    def test_reports_spam_and_junk_with_rule_suggestion(self):
+        code, out = self.run_main()
+        self.assertEqual(code, 0, out)
+        self.assertIn("inbox_suggestions=2", out)
+        self.assertIn("Possible missed spam and junk-mail candidates in INBOX", out)
+        self.assertIn("checked=3 skipped_by_ignore_rule=0 skipped_by_rules=1", out)
+        self.assertLess(out.index("You won!"), out.index("Storage ideas"))  # spam listed first
+        self.assertIn("shopnation.com (1): from_regex: '@(.+\\.)?shopnation\\.com(>|$)'", out)
+        with contextlib.closing(sqlite3.connect(self.db)) as c:
+            rows = dict(c.execute("SELECT uid, verdict FROM spam_checked WHERE mailbox='INBOX'"))
+        self.assertEqual(rows, {11: "commercial_junk", 12: "spam", 13: "ok"})
+
+    def test_evidence_and_prompt(self):
+        self.run_main("--checks-only")
+        req = self.client.requests[0]
+        msgs = {m["from"]: m for m in json.loads(req["messages"][0]["content"])}
+        self.assertNotIn("Woodpeckers <deals@e.woodpeck.com>", msgs)  # rule-matched mail never leaves
+        shop = msgs["Shop Nation <promo@shopnation.com>"]
+        self.assertEqual(shop["history"]["domain"], {"INBOX": 1, "Commercial Junk Mail": 1, "Spam": 0})
+        self.assertFalse(shop["seen"])
+        self.assertTrue(msgs["Mom <mom@gmail.com>"]["seen"])
+        self.assertIn('"Commercial Junk Mail" folder', req["system"])
+        self.assertIn("(me@example.com)", req["system"])
+        self.assertEqual(req["output_config"]["format"]["schema"]["properties"]["candidates"]["items"]
+                         ["properties"]["kind"]["enum"], ["spam", "commercial_junk"])
+
+    def test_runs_beside_spam_check_and_once_per_message(self):
+        _, out = self.run_main()
+        self.assertIn("Possible false positives in Spam", out)
+        _, again = self.run_main()
+        self.assertIn("checked=0 skipped_by_ignore_rule=0 skipped_by_rules=1", again)
+        self.assertEqual(len(self.client.requests), 1)
+
+
+class InboxClient:
+    def __init__(self, kinds):
+        self.kinds, self.requests = kinds, []
+        self.beta = SimpleNamespace(messages=SimpleNamespace(create=self.create))
+
+    def create(self, **kw):
+        self.requests.append(kw)
+        found = [{"id": m["id"], "kind": k, "confidence": "high", "reason": "Fits."}
+                 for m in json.loads(kw["messages"][0]["content"])
+                 for key, k in self.kinds.items() if key in m["from"].lower()]
+        return SimpleNamespace(stop_reason="end_turn", content=[
+            SimpleNamespace(type="text", text=json.dumps({"candidates": found}))])
+
+
 class Helpers(unittest.TestCase):
+    def test_sender_filter(self):
+        label, rx = mp.sender_filter('"W eCLUB" <w@e.woodpeck.com>')
+        self.assertEqual(label, "woodpeck.com")
+        self.assertRegex("A <b@woodpeck.com>", rx)
+        self.assertNotRegex("A <b@notwoodpeck.com>", rx)
+        self.assertEqual(mp.sender_filter("Joe <joe@gmail.com>")[0], "joe@gmail.com")
+        self.assertIsNone(mp.sender_filter("no address"))
+
     def test_base_domain(self):
         self.assertEqual(mp.base_domain("info.ballotpedia.org"), "ballotpedia.org")
         self.assertEqual(mp.base_domain("mail.shop.co.uk"), "shop.co.uk")

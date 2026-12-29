@@ -151,15 +151,44 @@ Setup:
 
 1. Install the SDK for the Python that runs the script: `pip install anthropic`. If the system Python refuses, use a virtual environment with `pyyaml` and `anthropic`, and run the script with that environment's `python`.
 2. Add an API key to the account's `credentials_json` file: `"anthropic": {"api_key": "..."}`, next to the email entries (inside `accounts` if the file uses that form). Without it, the SDK's own sign-in is used (`ANTHROPIC_API_KEY`, or `ant auth login`).
-3. Try it without touching anything: `./mail-prune.py --spam-check-only --dry-run --verbose`
+3. Try it without touching anything: `./mail-prune.py --checks-only --dry-run --verbose`
 
 Notes:
 
 - For each message, the program sends the From, To, Subject and Date headers, the SPF/DKIM/DMARC results, up to 1,000 characters of text, and counts of earlier mail from that sender to the Claude API.
 - Each message is judged once and so appears in one report only. If the API call fails, the messages are retried on the next run and the failure is listed under Errors. Pruning is not affected.
 - `--dry-run` still calls the API but does not mark messages as checked.
-- `--spam-check-only` skips pruning and the SMTP notification.
+- `--checks-only` (formerly `--spam-check-only`, which still works) runs only the AI checks: no pruning and no SMTP notification.
 - The check does not run with `--mailbox`.
 - Candidates cause an SMTP notification even with `only_on_warnings: true`.
+
+## AI inbox check (missed spam and junk-mail candidates)
+
+The reverse of the spam check: each regular run asks Claude to look through new messages in the INBOX and lists two kinds of mail at the top of the report:
+
+- **spam**: junk the provider's filter missed (phishing, scams, cold pitches).
+- **commercial junk**: genuine marketing from companies you deal with, which belongs in your junk-mail folder rather than the INBOX. These are grouped by sender, each with a `from_regex` you can use in a mail-prune rule or a server-side filter.
+
+It only reports: the INBOX is opened read-only and nothing is moved. Messages that one of the account's INBOX rules already matches are skipped and never sent to the AI, since pruning handles them anyway. Personal and transactional mail (receipts, shipping, bank alerts, sign-in notices) is never listed.
+
+```yaml
+inbox_check:
+  enabled: true
+  # Defaults:
+  # mailbox: INBOX
+  # junk_mailbox: Commercial Junk Mail
+  # spam_mailbox: Spam
+  # sent_mailbox: Sent
+  # history_mailboxes: [INBOX, Commercial Junk Mail, Spam]
+  # lookback_days: 7
+  # max_messages: 100
+  # ignore_from_regex: null
+  # model: claude-opus-5-6
+  # api_key_name: anthropic
+```
+
+Setup is the same as for the spam check, and an account can override any setting with its own `inbox_check:` block. Besides the evidence the spam check sends, each message includes whether you have opened it, and the sender counts cover the junk-mail and spam folders too. Each message is judged once.
+
+Try it: `./mail-prune.py --checks-only --dry-run --verbose`
 
 Tests: `python3 -m unittest`
