@@ -1028,6 +1028,8 @@ SPAM_CHECK_DEFAULTS: Dict[str, Any] = {
     "ignore_from_regex": None,
     "model": "claude-opus-5-6",
     "api_key_name": "anthropic",
+    "api_key_field": "api_key",
+    "api_key_file": None,  # default: the account's credentials_json
 }
 
 SPAM_BATCH_SIZE = 25
@@ -1116,6 +1118,8 @@ INBOX_CHECK_DEFAULTS: Dict[str, Any] = {
     "ignore_from_regex": None,
     "model": "claude-opus-5-6",
     "api_key_name": "anthropic",
+    "api_key_field": "api_key",
+    "api_key_file": None,  # default: the account's credentials_json
 }
 
 INBOX_KINDS = ["spam", "commercial_junk"]
@@ -1384,12 +1388,19 @@ def classify_messages(client: Any, model: str, messages: List[dict], system_prom
     return list(out.values())
 
 
-def make_anthropic_client(creds: dict, key_name: str) -> Any:
+def make_anthropic_client(creds: dict, key_name: str, key_field: str = "api_key",
+                          key_file: Optional[str] = None) -> Any:
     try:
         import anthropic
     except ImportError:
-        raise RuntimeError("spam check needs the 'anthropic' Python package (see README)")
-    api_key = get_password(creds, key_name, "api_key")
+        raise RuntimeError("AI checks need the 'anthropic' Python package (see README)")
+    if key_file:
+        api_key = get_password(load_creds(expand_path(key_file)), key_name, key_field)
+        if not api_key:
+            # A file was named on purpose: don't quietly fall back to some other credential.
+            raise RuntimeError(f"no API key at {key_name!r} -> {key_field!r} in {key_file}")
+    else:
+        api_key = get_password(creds, key_name, key_field)
     # Without a stored key the SDK looks for ANTHROPIC_API_KEY or an `ant auth login` profile.
     return anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
 
@@ -1467,7 +1478,8 @@ def run_mail_check(conn: sqlite3.Connection, acct: dict, settings: dict, profile
     errors: List[str] = []
     checked = 0
     if messages:
-        client = make_anthropic_client(creds, settings["api_key_name"])
+        client = make_anthropic_client(creds, settings["api_key_name"], settings["api_key_field"],
+                                       settings["api_key_file"])
         system_prompt = profile.system_prompt.format(**settings, owner=username)
         for start in range(0, len(messages), SPAM_BATCH_SIZE):
             batch = messages[start:start + SPAM_BATCH_SIZE]

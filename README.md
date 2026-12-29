@@ -150,7 +150,7 @@ An account can override any of these with its own `spam_check:` block, including
 Setup:
 
 1. Install the SDK for the Python that runs the script: `pip install anthropic`. If the system Python refuses, use a virtual environment with `pyyaml` and `anthropic`, and run the script with that environment's `python`.
-2. Add an API key to the account's `credentials_json` file: `"anthropic": {"api_key": "..."}`, next to the email entries (inside `accounts` if the file uses that form). Without it, the SDK's own sign-in is used (`ANTHROPIC_API_KEY`, or `ant auth login`).
+2. Add an API key to the account's `credentials_json` file: `"anthropic": {"api_key": "..."}`, next to the email entries (inside `accounts` if the file uses that form). To keep the key in a different file or under different names, set `api_key_file`, `api_key_name` and `api_key_field`, for example `api_key_file: ~/.passwords.json`, `api_key_name: Claude API key`, `api_key_field: scareduck-API-key`. If `api_key_file` is set and the key isn't there, the check fails with an error instead of trying other credentials. Without it, the SDK's own sign-in is used (`ANTHROPIC_API_KEY`, or `ant auth login`).
 3. Try it without touching anything: `./mail-prune.py --checks-only --dry-run --verbose`
 
 Notes:

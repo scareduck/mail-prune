@@ -302,6 +302,20 @@ class InboxClient:
 
 
 class Helpers(unittest.TestCase):
+    def test_api_key_from_separate_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "passwords.json")
+            with open(path, "w") as f:
+                json.dump({"Claude API key": {"scareduck-API-key": "sk-ant-test"}}, f)
+            fake = SimpleNamespace(Anthropic=lambda **kw: kw)
+            with mock.patch.dict(sys.modules, {"anthropic": fake}):
+                self.assertEqual(mp.make_anthropic_client({}, "Claude API key", "scareduck-API-key", path),
+                                 {"api_key": "sk-ant-test"})
+                with self.assertRaisesRegex(RuntimeError, "no API key"):
+                    mp.make_anthropic_client({}, "Claude API key", "wrong-field", path)
+                self.assertEqual(mp.make_anthropic_client({"anthropic": {"api_key": "k"}}, "anthropic"),
+                                 {"api_key": "k"})
+
     def test_sender_filter(self):
         label, rx = mp.sender_filter('"W eCLUB" <w@e.woodpeck.com>')
         self.assertEqual(label, "woodpeck.com")
