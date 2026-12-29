@@ -124,3 +124,42 @@ A `--mailbox` folder with no rules of its own and no `--rules-from` is skipped w
 - If `--mailbox` is provided, `--ignore-age` defaults to enabled (archival-folder behavior). A warning is printed to stderr when this happens implicitly.
 - `INBOX` is case-insensitive everywhere: `--mailbox Inbox`, `mailbox: inbox` and `INBOX` all refer to the same mailbox and share cache, queue and rule state. Rows that older versions stored under another spelling are merged into `INBOX` automatically on startup.
 - Use `--noignore-age` to force TTL mode even when `--mailbox` is specified.
+
+## AI spam check (false positives)
+
+When enabled, each regular run asks Claude to look through new messages in the spam folder and lists the ones that may be legitimate at the top of the report. It only reports: the spam folder is opened read-only and nothing is moved.
+
+```yaml
+spam_check:
+  enabled: true
+  mailbox: Spam                # folder to check
+  sent_mailbox: Sent
+  history_mailboxes:           # where to look for earlier mail from the same sender
+    - INBOX
+    - Receipts
+  ignore_from_regex: '@(.+\.)?known-spammer\.example(>|$)'   # never sent to the AI
+  # Defaults:
+  # lookback_days: 7
+  # max_messages: 100          # per run; the rest wait for the next run
+  # model: claude-opus-5-6
+  # api_key_name: anthropic    # entry in credentials_json
+```
+
+An account can override any of these with its own `spam_check:` block, including `enabled: false`.
+
+Setup:
+
+1. Install the SDK for the Python that runs the script: `pip install anthropic`. If the system Python refuses, use a virtual environment with `pyyaml` and `anthropic`, and run the script with that environment's `python`.
+2. Add an API key to the account's `credentials_json` file: `"anthropic": {"api_key": "..."}`, next to the email entries (inside `accounts` if the file uses that form). Without it, the SDK's own sign-in is used (`ANTHROPIC_API_KEY`, or `ant auth login`).
+3. Try it without touching anything: `./mail-prune.py --spam-check-only --dry-run --verbose`
+
+Notes:
+
+- For each message, the program sends the From, To, Subject and Date headers, the SPF/DKIM/DMARC results, up to 1,000 characters of text, and counts of earlier mail from that sender to the Claude API.
+- Each message is judged once and so appears in one report only. If the API call fails, the messages are retried on the next run and the failure is listed under Errors. Pruning is not affected.
+- `--dry-run` still calls the API but does not mark messages as checked.
+- `--spam-check-only` skips pruning and the SMTP notification.
+- The check does not run with `--mailbox`.
+- Candidates cause an SMTP notification even with `only_on_warnings: true`.
+
+Tests: `python3 -m unittest`
