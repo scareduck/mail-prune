@@ -107,7 +107,7 @@ On a normal run (no `--mailbox`), every mailbox named by a scoped rule is scanne
 mail-prune.py --mailbox Archive/2024 --rules-from INBOX
 ```
 
-A `--mailbox` folder with no rules of its own and no `--rules-from` is skipped with a warning. `INBOX` is matched case-insensitively. Other names must match exactly. The destination mailbox (`target_mailbox`/`trash_mailbox`) is never scanned. If a scoped rule or `--mailbox` names it, that account fails with an error.
+A `--mailbox` folder with no rules of its own and no `--rules-from` is skipped with a warning. `INBOX` is matched case-insensitively. Other names must match exactly. If a mailbox named by a scoped rule doesn't exist on an account (common with `rules.global` rules), that mailbox is skipped with a warning and the account's other mailboxes are still processed. A missing `--mailbox` folder is still an error. The destination mailbox (`target_mailbox`/`trash_mailbox`) is never scanned. If a scoped rule or `--mailbox` names it, that account fails with an error.
 
 ## Multi-account behavior notes
 

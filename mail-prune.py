@@ -1132,7 +1132,9 @@ def main() -> int:
                 if args.mailbox:
                     mailboxes = list(dict.fromkeys(norm_mailbox(m) for m in args.mailbox))
                 else:
-                    mailboxes = list(dict.fromkeys(mb for r in rules for mb in rule_home(r, mailbox_default)))
+                    homes = [mb for r in rules for mb in rule_home(r, mailbox_default)]
+                    # The account's own mailbox first, then scoped folders in config order.
+                    mailboxes = list(dict.fromkeys(([mailbox_default] if mailbox_default in homes else []) + homes))
                 borrowed = [norm_mailbox(m) for m in args.rules_from]
                 if norm_mailbox(dest_mailbox) in {norm_mailbox(m) for m in mailboxes}:
                     raise RuntimeError(f"refusing to scan destination mailbox '{dest_mailbox}'")
@@ -1154,6 +1156,7 @@ def main() -> int:
                     total_ingested = 0
                     total_cache_pruned = 0
 
+                    scanned_mailboxes: List[str] = []
                     for mailbox in mailboxes:
                         mb_rules = [r for r in rules if rule_applies_to_mailbox(r, mailbox, mailbox_default, borrowed)]
                         if not mb_rules:
@@ -1163,7 +1166,16 @@ def main() -> int:
                             elif args.verbose:
                                 print(f"[{username}:{mailbox}] no rules apply; skipping")
                             continue
-                        select_mailbox(imap, mailbox)
+                        try:
+                            select_mailbox(imap, mailbox)
+                        except RuntimeError as e:
+                            if args.mailbox:
+                                raise  # explicitly requested: a missing folder is an error
+                            # Pulled in by a scoped rule (often a global one) that doesn't fit
+                            # this account: skip it, keep pruning the account's other mailboxes.
+                            warnings_all.append(f"[{username}:{mailbox}] skipped, cannot select: {e}")
+                            continue
+                        scanned_mailboxes.append(mailbox)
                         uidvalidity, uidnext = status_uidvalidity_uidnext(imap, mailbox)
                         if args.verbose:
                             print(f"\n=== Account: {username} Mailbox: {mailbox} (UIDVALIDITY={uidvalidity}, UIDNEXT={uidnext}) ===")
@@ -1208,7 +1220,7 @@ def main() -> int:
                     if not effective_ignore_age:
                         # A rule's home is where its config puts it (not where a --mailbox
                         # override happened to run it). Only check rules whose home was scanned.
-                        scanned = set(mailboxes)
+                        scanned = set(scanned_mailboxes)
                         checked = [(raw, rule_home(r, mailbox_default)) for raw, r in zip(raw_rules, rules)]
                         checked = [(raw, home) for raw, home in checked if scanned & set(home)]
                         warnings = stale_rule_warnings_deadman(conn, [raw for raw, _ in checked], utc_now(),
@@ -1219,7 +1231,7 @@ def main() -> int:
                         f"mail-prune run: {utc_now().isoformat()}\n"
                         f"account={username}\n"
                         f"mode={'DRY-RUN' if args.dry_run else 'LIVE'}\n"
-                        f"mailboxes={', '.join(mailboxes)}\n"
+                        f"mailboxes={', '.join(scanned_mailboxes) or 'none'}\n"
                         f"dest_mailbox={dest_mailbox}\n"
                         f"ignore_age={effective_ignore_age}\n"
                         f"cache_rows_pruned={total_cache_pruned}\n"
