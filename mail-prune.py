@@ -1361,7 +1361,9 @@ def classify_messages(client: Any, model: str, messages: List[dict], system_prom
         model=model,
         max_tokens=16000,
         betas=["server-side-fallback-2026-07-01"],
-        fallbacks="default",  # phishing text can trip a safety refusal; let another model answer
+        # Phishing text can trip a safety refusal; let another model answer. Sent via extra_body
+        # so SDK releases that predate the `fallbacks` argument (e.g. 0.107) still work.
+        extra_body={"fallbacks": "default"},
         system=system_prompt,
         output_config={"effort": "medium", "format": {"type": "json_schema", "schema": verdict_schema(kinds)}},
         messages=[{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
