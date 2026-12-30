@@ -335,5 +335,87 @@ class Helpers(unittest.TestCase):
         self.assertEqual(mp.one_line("a\n  * fake\x1b[0m", 50), "a * fake[0m")
 
 
+YAHOO_LIST = [
+    b'(\\HasNoChildren) "/" "Inbox"',
+    b'(\\Junk \\HasNoChildren) "/" "Bulk"',
+    b'(\\HasNoChildren) "/" "Junk"',
+    b'(\\Sent \\HasNoChildren) "/" "Sent"',
+    (b'(\\HasNoChildren) "/" {11}', b'Odd "name"\\'),
+    b'(\\HasNoChildren) "/" Plain',
+]
+
+
+class SpecialFolders(unittest.TestCase):
+    def imap(self, listing=YAHOO_LIST, typ="OK"):
+        return SimpleNamespace(list=lambda: (typ, listing))
+
+    def test_list_parsing(self):
+        folders = mp.list_folders(self.imap())
+        self.assertIn("\\junk", folders["Bulk"])
+        self.assertEqual(set(folders), {"Inbox", "Bulk", "Junk", "Sent", 'Odd "name"\\', "Plain"})
+        self.assertIsNone(mp.list_folders(self.imap(typ="NO")))
+
+    def test_unset_folders_come_from_flags(self):
+        spam = mp.check_settings(mp.SPAM_PROFILE, {"spam_check": {"enabled": True}}, {})
+        mp.resolve_special_folders(self.imap(), spam, "spam_check")
+        self.assertEqual((spam["mailbox"], spam["sent_mailbox"], spam["history_mailboxes"]),
+                         ("Bulk", "Sent", ["INBOX"]))
+
+        inbox = mp.check_settings(mp.INBOX_PROFILE, {"inbox_check": {"enabled": True}}, {})
+        mp.resolve_special_folders(self.imap(), inbox, "inbox_check")
+        self.assertEqual(inbox["spam_mailbox"], "Bulk")
+        # No "Commercial Junk Mail" on this server, so it is left out of the history searches.
+        self.assertEqual(inbox["history_mailboxes"], ["INBOX", "Bulk"])
+
+    def test_explicit_settings_win(self):
+        cfg = {"spam_check": {"mailbox": "Junk"}}
+        acct = {"spam_check": {"history_mailboxes": ["INBOX", "Nowhere"]}}
+        spam = mp.check_settings(mp.SPAM_PROFILE, cfg, acct)
+        mp.resolve_special_folders(self.imap(), spam, "spam_check")
+        self.assertEqual((spam["mailbox"], spam["history_mailboxes"]), ("Junk", ["INBOX", "Nowhere"]))
+
+    def test_default_kept_when_it_has_the_flag_or_list_fails(self):
+        listing = [b'(\\Junk) "/" "Archive Junk"', b'(\\Junk) "/" "Spam"']
+        spam = mp.check_settings(mp.SPAM_PROFILE, {}, {})
+        mp.resolve_special_folders(self.imap(listing), spam, "spam_check")
+        self.assertEqual(spam["mailbox"], "Spam")
+        spam = mp.check_settings(mp.SPAM_PROFILE, {}, {})
+        mp.resolve_special_folders(self.imap(typ="NO"), spam, "spam_check")
+        self.assertEqual(spam["mailbox"], "Spam")
+
+
+class ConfigWarnings(unittest.TestCase):
+    def test_clean_config(self):
+        cfg = {"accounts": [{"username": "a@x", "spam_check": {"mailbox": "Bulk"}}], "database": {}, "notify": {},
+               "smtp": {}, "rules": {"global": [], "per_address": {"a@x": []}},
+               "spam_check": {"enabled": True}, "inbox_check": {"enabled": True}}
+        self.assertEqual(mp.config_warnings(cfg, mp.normalize_accounts(cfg)), [])
+
+    def test_misplaced_and_unknown(self):
+        cfg = {"accounts": [{"username": "a@x", "inbox_check": {"modle": "m"}}],
+               "rules": {"global": [], "spam_check": {}, "glob": [],
+                         "per_address": {"a@x": [], "inbox_check": {"enabled": True}, "old@y": []}},
+               "spam_chek": {}, "spam_check": {"enable": True}}
+        w = "\n".join(mp.config_warnings(cfg, mp.normalize_accounts(cfg)))
+        self.assertIn("unknown top-level key 'spam_chek'", w)
+        self.assertIn("rules.spam_check is ignored here", w)
+        self.assertIn("unknown key rules.glob", w)
+        self.assertIn("rules.per_address.inbox_check is ignored here", w)
+        self.assertIn("rules.per_address.old@y matches no configured account", w)
+        self.assertNotIn("per_address.a@x", w)
+        self.assertIn("unknown setting spam_check.enable", w)
+        self.assertIn("unknown setting accounts[a@x].inbox_check.modle", w)
+
+
+
+class ConfigWarningsInReport(MainHarness, unittest.TestCase):
+    def test_shown_in_report(self):
+        self.cfg["rules"] = {"global": self.cfg["rules"], "per_address": {"inbox_check": {"enabled": True}}}
+        code, out = self.run_main("--checks-only", "--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertIn("config: rules.per_address.inbox_check is ignored here", out)
+        self.assertIn("warnings=1", out)
+
+
 if __name__ == "__main__":
     unittest.main()

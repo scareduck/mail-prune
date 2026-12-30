@@ -42,7 +42,7 @@ from datetime import datetime, timedelta, timezone
 from email.header import decode_header, make_header
 from email.message import EmailMessage
 from email.utils import parseaddr
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import smtplib
 
@@ -1192,11 +1192,127 @@ CHECK_PROFILES = (SPAM_PROFILE, INBOX_PROFILE)
 
 
 def check_settings(profile: CheckProfile, cfg: dict, acct: dict) -> dict:
-    settings = {**profile.defaults, **(cfg.get(profile.key) or {}), **(acct.get(profile.key) or {})}
+    given = {**(cfg.get(profile.key) or {}), **(acct.get(profile.key) or {})}
+    settings = {**profile.defaults, **given}
+    settings["_explicit"] = frozenset(given)
     if "history_mailboxes" in settings and settings["history_mailboxes"] is None:
-        settings["history_mailboxes"] = list(dict.fromkeys(
-            [settings["mailbox"], settings["junk_mailbox"], settings["spam_mailbox"]]))
+        settings["history_mailboxes"] = default_history_mailboxes(settings)
     return settings
+
+
+def default_history_mailboxes(settings: dict) -> List[str]:
+    return list(dict.fromkeys([settings["mailbox"], settings["junk_mailbox"], settings["spam_mailbox"]]))
+
+
+# Settings that name a special folder, the RFC 6154 flag that finds it, and the profiles they belong to.
+SPECIAL_FOLDER_SETTINGS = [
+    ("spam_check", "mailbox", "\\Junk"),
+    ("inbox_check", "spam_mailbox", "\\Junk"),
+    ("spam_check", "sent_mailbox", "\\Sent"),
+    ("inbox_check", "sent_mailbox", "\\Sent"),
+]
+
+
+def list_folders(imap: imaplib.IMAP4) -> Optional[Dict[str, Set[str]]]:
+    """Folder name -> lower-cased flags, from LIST. None if LIST fails."""
+    try:
+        typ, data = imap.list()
+    except Exception:
+        return None
+    if typ != "OK":
+        return None
+    out: Dict[str, Set[str]] = {}
+    for item in data or []:
+        literal = None
+        if isinstance(item, tuple):
+            item, literal = item[0], item[1]
+        if not isinstance(item, (bytes, bytearray)):
+            continue
+        line = item.decode("utf-8", errors="replace")
+        m = re.match(r'\(([^)]*)\)\s+(?:"(?:[^"\\]|\\.)*"|NIL)\s*(.*)$', line, re.IGNORECASE)
+        if not m:
+            continue
+        flags = {f.lower() for f in m.group(1).split()}
+        rest = m.group(2).strip()
+        if literal is not None:
+            name = literal.decode("utf-8", errors="replace")
+        elif rest.startswith('"') and rest.endswith('"') and len(rest) >= 2:
+            name = re.sub(r'\\(.)', r'\1', rest[1:-1])
+        else:
+            name = rest
+        if name:
+            out[name] = flags
+    return out
+
+
+def resolve_special_folders(imap: imaplib.IMAP4, settings: dict, profile_key: str) -> None:
+    """
+    Fill folder settings the config left unset from the server's special-use flags (\\Junk, \\Sent),
+    and drop default history folders the account doesn't have. Explicit settings are never changed.
+    """
+    folders = list_folders(imap)
+    if not folders:
+        return
+    explicit = settings.get("_explicit", frozenset())
+    for key, setting, flag in SPECIAL_FOLDER_SETTINGS:
+        if key != profile_key or setting in explicit:
+            continue
+        found = sorted(n for n, f in folders.items() if flag.lower() in f)
+        if found and settings[setting] not in found:
+            settings[setting] = found[0]
+    if "history_mailboxes" not in explicit:
+        names = {norm_mailbox(n) for n in folders} | {"INBOX"}
+        base = (default_history_mailboxes(settings) if profile_key == "inbox_check"
+                else list(settings["history_mailboxes"]))
+        settings["history_mailboxes"] = [m for m in base if norm_mailbox(m) in names]
+
+
+KNOWN_TOP_LEVEL_KEYS = {"account", "accounts", "database", "notify", "smtp", "rules"}
+
+
+def config_warnings(cfg: dict, accounts: List[dict]) -> List[str]:
+    """Warnings for config entries the script would otherwise ignore without a word."""
+    out: List[str] = []
+    check_keys = {p.key for p in CHECK_PROFILES}
+
+    def misplaced(where: str, key: str) -> str:
+        return (f"config: {where}{key} is ignored here; {key} goes at the top level "
+                f"(all accounts) or inside an account under accounts:")
+
+    for k in cfg:
+        if k not in KNOWN_TOP_LEVEL_KEYS | check_keys:
+            out.append(f"config: unknown top-level key '{k}' is ignored")
+
+    rules = cfg.get("rules")
+    if isinstance(rules, dict):
+        for k in rules:
+            if k in check_keys:
+                out.append(misplaced("rules.", k))
+            elif k not in ("global", "per_address"):
+                out.append(f"config: unknown key rules.{k} is ignored (expected global or per_address)")
+        per_address = rules.get("per_address")
+        if isinstance(per_address, dict):
+            usernames = {a.get("username") for a in accounts}
+            for k in per_address:
+                if k in check_keys:
+                    out.append(misplaced("rules.per_address.", k))
+                elif k not in usernames:
+                    out.append(f"config: rules.per_address.{k} matches no configured account; "
+                               f"its rules are never used")
+
+    sections = [("", cfg)] + [(f"accounts[{a.get('username', '?')}].", a) for a in accounts]
+    for profile in CHECK_PROFILES:
+        for where, holder in sections:
+            sect = holder.get(profile.key)
+            if sect is None:
+                continue
+            if not isinstance(sect, dict):
+                out.append(f"config: {where}{profile.key} must be a mapping of settings")
+                continue
+            for k in sect:
+                if k not in profile.defaults:
+                    out.append(f"config: unknown setting {where}{profile.key}.{k} is ignored")
+    return out
 
 
 def sender_filter(frm: str) -> Optional[Tuple[str, str]]:
@@ -1429,6 +1545,8 @@ def run_mail_check(conn: sqlite3.Connection, acct: dict, settings: dict, profile
     imap = connect_imap(acct["host"], int(acct.get("port", 993)), bool(acct.get("starttls", False)))
     try:
         login_imap(imap, username, password)
+        resolve_special_folders(imap, settings, profile.key)
+        mailbox = settings["mailbox"]
         typ, data = imap.select(imap_quote(mailbox), readonly=True)
         if typ != "OK":
             raise RuntimeError(f"cannot open mailbox '{mailbox}': {data}")
@@ -1583,6 +1701,7 @@ def main() -> int:
     notify = cfg.get("notify", {}) or {}
     raw_rules_cfg = cfg.get("rules", []) or []
     accounts = normalize_accounts(cfg)
+    cfg_warnings = config_warnings(cfg, accounts)
 
     if args.address:
         accounts = [a for a in accounts if a.get("username") == args.address]
@@ -1611,7 +1730,7 @@ def main() -> int:
     conn = sqlite3.connect(db_path, timeout=30)
     try:
         all_summaries: List[str] = []
-        warnings_all: List[str] = []
+        warnings_all: List[str] = list(cfg_warnings)
         errors_all: List[str] = []
         first_creds_path: Optional[str] = None
         first_username: Optional[str] = None

@@ -109,6 +109,10 @@ mail-prune.py --mailbox Archive/2024 --rules-from INBOX
 
 A `--mailbox` folder with no rules of its own and no `--rules-from` is skipped with a warning. `INBOX` is matched case-insensitively. Other names must match exactly. If a mailbox named by a scoped rule doesn't exist on an account (common with `rules.global` rules), that mailbox is skipped with a warning and the account's other mailboxes are still processed. A missing `--mailbox` folder is still an error. The destination mailbox (`target_mailbox`/`trash_mailbox`) is never scanned. If a scoped rule or `--mailbox` names it, that account fails with an error.
 
+## Config checks
+
+Each run warns about config entries it would otherwise ignore without a word: unknown top-level keys, unknown keys under `rules:`, `rules.per_address` entries that match no configured account, `spam_check`/`inbox_check` blocks placed under `rules:`, and unknown settings inside `spam_check`/`inbox_check` blocks. The warnings appear in the report.
+
 ## Multi-account behavior notes
 
 - Best effort: one account failure does not abort other accounts.
@@ -145,7 +149,9 @@ spam_check:
   # api_key_name: anthropic    # entry in credentials_json
 ```
 
-An account can override any of these with its own `spam_check:` block, including `enabled: false`.
+An account can override any of these with its own `spam_check:` block, including `enabled: false`. These blocks go at the top level or inside an account under `accounts:`, never under `rules:`.
+
+Folders the config doesn't name are found from the server's special-use flags: the folder marked `\Junk` is used as the spam folder (Yahoo's `Bulk`, for example) and the one marked `\Sent` as the sent folder. The default name wins if that folder carries the flag. Default history folders the account doesn't have are left out. Anything you set explicitly is used as is.
 
 Setup:
 
@@ -177,9 +183,9 @@ inbox_check:
   # Defaults:
   # mailbox: INBOX
   # junk_mailbox: Commercial Junk Mail
-  # spam_mailbox: Spam
-  # sent_mailbox: Sent
-  # history_mailboxes: [INBOX, Commercial Junk Mail, Spam]
+  # spam_mailbox: Spam         # or the server's \Junk folder
+  # sent_mailbox: Sent         # or the server's \Sent folder
+  # history_mailboxes: [INBOX, Commercial Junk Mail, Spam]   # those the account has
   # lookback_days: 7
   # max_messages: 100
   # ignore_from_regex: null
